@@ -1,0 +1,326 @@
+// Generates assets/profile-card-dark.svg and assets/profile-card-light.svg
+// from GitHub GraphQL data. Node 20+, built-ins only.
+import { writeFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const TOKEN = process.env.GITHUB_TOKEN;
+const LOGIN = process.env.GITHUB_LOGIN || 'iamgiolaga';
+if (!TOKEN) {
+  console.error('GITHUB_TOKEN is required');
+  process.exit(1);
+}
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function gql(query, variables = {}) {
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'profile-card-generator',
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+  const json = await res.json();
+  if (json.errors?.length) throw new Error(`GitHub API error: ${json.errors.map((e) => e.message).join('; ')}`);
+  if (!json.data) throw new Error('GitHub API returned no data');
+  return json.data;
+}
+
+const dayKey = (d) => d.toISOString().slice(0, 10);
+
+function flattenDays(calendar) {
+  if (!calendar || !Array.isArray(calendar.weeks)) throw new Error('missing contributionCalendar');
+  return calendar.weeks.flatMap((w) => w.contributionDays);
+}
+
+async function fetchMain() {
+  const data = await gql(
+    `query($login:String!){ user(login:$login){ createdAt
+      contributionsCollection{ restrictedContributionsCount
+        contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount } } } } } }`,
+    { login: LOGIN },
+  );
+  const u = data.user;
+  if (!u) throw new Error('user not found');
+  const cal = u.contributionsCollection.contributionCalendar;
+  if (typeof cal.totalContributions !== 'number') throw new Error('missing totalContributions');
+  return {
+    createdAt: new Date(u.createdAt),
+    total: cal.totalContributions,
+    restricted: u.contributionsCollection.restrictedContributionsCount,
+    days: flattenDays(cal),
+  };
+}
+
+async function fetchAllDays(createdAt, seedDays) {
+  const map = new Map();
+  for (const d of seedDays) map.set(d.date, d.contributionCount);
+  const now = new Date();
+  let from = new Date(Date.UTC(createdAt.getUTCFullYear(), createdAt.getUTCMonth(), createdAt.getUTCDate()));
+  while (from < now) {
+    let to = new Date(from.getTime() + 364 * 86400000);
+    if (to > now) to = now;
+    const data = await gql(
+      `query($login:String!,$from:DateTime!,$to:DateTime!){ user(login:$login){
+        contributionsCollection(from:$from,to:$to){
+          contributionCalendar{ weeks{ contributionDays{ date contributionCount } } } } } }`,
+      { login: LOGIN, from: from.toISOString(), to: to.toISOString() },
+    );
+    const cal = data.user?.contributionsCollection?.contributionCalendar;
+    for (const d of flattenDays(cal)) map.set(d.date, d.contributionCount);
+    from = new Date(to.getTime() + 86400000);
+  }
+  return map;
+}
+
+function streaks(map) {
+  const dates = [...map.keys()].sort();
+  let longest = 0;
+  let run = 0;
+  let prev = null;
+  for (const date of dates) {
+    const c = map.get(date);
+    const contiguous = prev !== null && new Date(date) - new Date(prev) === 86400000;
+    if (c > 0) run = contiguous && run > 0 ? run + 1 : 1;
+    else run = 0;
+    if (run > longest) longest = run;
+    prev = date;
+  }
+  // current streak: ending today, or yesterday if today is still 0
+  let cur = 0;
+  let d = new Date();
+  d = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  if ((map.get(dayKey(d)) ?? 0) === 0) d = new Date(d.getTime() - 86400000);
+  while ((map.get(dayKey(d)) ?? 0) > 0) {
+    cur++;
+    d = new Date(d.getTime() - 86400000);
+  }
+  return { current: cur, longest };
+}
+
+async function fetchRepos() {
+  const repos = [];
+  let after = null;
+  for (;;) {
+    const data = await gql(
+      `query($login:String!,$after:String){ user(login:$login){
+        repositories(ownerAffiliations:OWNER, privacy:PUBLIC, first:50, after:$after){
+          pageInfo{ hasNextPage endCursor }
+          nodes{ stargazerCount isFork
+            languages(first:20, orderBy:{field:SIZE,direction:DESC}){ edges{ size node{ name } } } } } } }`,
+      { login: LOGIN, after },
+    );
+    const r = data.user?.repositories;
+    if (!r) throw new Error('missing repositories');
+    repos.push(...r.nodes);
+    if (!r.pageInfo.hasNextPage) break;
+    after = r.pageInfo.endCursor;
+  }
+  return repos;
+}
+
+// largest-remainder rounding to 1 decimal, sum exactly 100.0
+function percentages(values) {
+  const total = values.reduce((a, b) => a + b, 0);
+  const raw = values.map((v) => (v / total) * 1000);
+  const floors = raw.map(Math.floor);
+  let left = 1000 - floors.reduce((a, b) => a + b, 0);
+  const order = raw.map((r, i) => [r - floors[i], i]).sort((a, b) => b[0] - a[0]);
+  for (const [, i] of order) {
+    if (left <= 0) break;
+    floors[i]++;
+    left--;
+  }
+  return floors.map((f) => f / 10);
+}
+
+const fmtInt = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmtDate = (d) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+const trunc = (s) => (s.length > 18 ? s.slice(0, 17) + '…' : s);
+const r1 = (n) => Math.round(n * 10) / 10;
+const num = (n) => String(r1(n));
+
+function segments(pcts) {
+  const n = pcts.length;
+  const avail = 320 - 2 * (n - 1);
+  let w = pcts.map((p) => Math.max(4, (p / 100) * avail));
+  const sum = w.reduce((a, b) => a + b, 0);
+  if (Math.abs(sum - avail) > 1e-9) {
+    const big = w.indexOf(Math.max(...w));
+    w[big] -= sum - avail;
+  }
+  w = w.map(r1);
+  const out = [];
+  let x = 488;
+  w.forEach((wi, i) => {
+    if (i === n - 1) wi = r1(808 - x); // end exactly at 808
+    out.push({ x: r1(x), w: wi });
+    x = r1(x + wi + 2);
+  });
+  return out;
+}
+
+const THEMES = {
+  dark: {
+    bg: '#121211', fg: '#F2EEE5', mu: '#A39E94', strike: '#FF6A55', line: '#3A3934',
+    lang: ['#A6E36B', '#F0B429', '#7B93FF', '#A68CFF'], other: '#6B665D',
+    band: ['#A6E36B', '#F0B429', '#7B93FF', '#A68CFF'],
+  },
+  light: {
+    bg: '#F2EEE5', fg: '#121211', mu: '#5C574E', strike: '#B82C1B', line: '#CFC8BA',
+    lang: ['#0F3D2E', '#8A6410', '#2445C8', '#4B2FC0'], other: '#5C574E',
+    band: ['#0F3D2E', '#F0B429', '#2445C8', '#4B2FC0'],
+  },
+};
+
+function render(t, v) {
+  const rows = v.langs; // [{name,pct,color}] incl. Other as last when present
+  const segs = segments(rows.map((r) => r.pct));
+  const colorOf = (i) => (rows[i].other ? t.other : t.lang[i]);
+  const heroSize = v.hero.length > 6 ? 72 : 88;
+  const daysLabel = (n) => (n === 1 ? 'day' : 'days');
+  const descLangs = rows.map((r) => `${r.other ? 'other' : r.name} ${r.pct.toFixed(1)}%`).join(', ');
+  const desc = `${v.hero} contributions in the last year. Current streak ${v.current} ${daysLabel(v.current)}, longest streak ${v.longest} ${daysLabel(v.longest)}, ${v.stars} stars on public repos. Top languages in public repos: ${descLangs}. Updated ${v.date}.`;
+
+  const bar = segs
+    .map((s, i) => `  <rect class="grow d${i + 1}" x="${num(s.x)}" y="124" width="${num(s.w)}" height="10" rx="2" fill="${colorOf(i)}"/>`)
+    .join('\n');
+  const legend = rows
+    .map((r, i) => {
+      const y = 166 + 24 * i;
+      const name = r.other
+        ? 'Other'
+        : `<tspan id="v-lang${i + 1}">${esc(trunc(r.name))}</tspan>`;
+      return `    <rect x="488" y="${y - 9}" width="10" height="10" rx="2" fill="${colorOf(i)}"/>
+    <text class="sans fg" x="506" y="${y}" font-size="14">${name}</text>
+    <text class="sans mu num" x="808" y="${y}" font-size="14" text-anchor="end"><tspan id="v-pct${i + 1}">${r.pct.toFixed(1)}%</tspan></text>`;
+    })
+    .join('\n');
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="t d">
+  <title id="t">Giovanni Laganà on GitHub</title>
+  <desc id="d">${esc(desc)}</desc>
+  <style>
+    .sans{font-family:"Schibsted Grotesk",-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif}
+    .serif{font-family:"Newsreader","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;font-style:italic}
+    .fg{fill:${t.fg}}
+    .mu{fill:${t.mu}}
+    .num{font-variant-numeric:tabular-nums}
+    @keyframes rise{from{opacity:0;transform:translateY(6px)}}
+    @keyframes grow{from{transform:scaleX(0)}}
+    @keyframes draw{from{stroke-dashoffset:56}}
+    .rise{animation:rise .5s cubic-bezier(.2,.7,.2,1) both}
+    .grow{transform-box:fill-box;transform-origin:0 50%;animation:grow .6s cubic-bezier(.2,.7,.2,1) both}
+    .strike{stroke-dasharray:56;animation:draw .45s ease-out both;animation-delay:.5s}
+    .d1{animation-delay:.1s}
+    .d2{animation-delay:.18s}
+    .d3{animation-delay:.26s}
+    .d4{animation-delay:.34s}
+    .d5{animation-delay:.42s}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+  </style>
+  <defs>
+    <clipPath id="c"><rect width="840" height="320" rx="4"/></clipPath>
+  </defs>
+
+  <!-- Card background and top colour band (4 project colours) -->
+  <g clip-path="url(#c)">
+    <rect width="840" height="320" fill="${t.bg}"/>
+    <rect class="grow d1" x="0" y="0" width="210" height="4" fill="${t.band[0]}"/>
+    <rect class="grow d2" x="210" y="0" width="210" height="4" fill="${t.band[1]}"/>
+    <rect class="grow d3" x="420" y="0" width="210" height="4" fill="${t.band[2]}"/>
+    <rect class="grow d4" x="630" y="0" width="210" height="4" fill="${t.band[3]}"/>
+  </g>
+  <rect x="0.5" y="0.5" width="839" height="319" rx="4" fill="none" stroke="${t.line}"/>
+
+  <!-- Header: name + handle (left), tagline with struck word (right) -->
+  <text class="sans fg" x="32" y="48" font-size="16" font-weight="700">Giovanni Laganà<tspan class="mu" font-weight="400" dx="8">@iamgiolaga</tspan></text>
+  <text class="sans fg" x="648" y="48" font-size="14" text-anchor="end" textLength="102" lengthAdjust="spacingAndGlyphs">I turn everyday</text>
+  <text class="sans mu" x="654" y="48" font-size="14" textLength="52" lengthAdjust="spacingAndGlyphs">friction</text>
+  <line class="strike" x1="652" y1="44" x2="708" y2="44" stroke="${t.strike}" stroke-width="2" stroke-linecap="round"/>
+  <text class="sans fg" x="712" y="48" font-size="14" textLength="96" lengthAdjust="spacingAndGlyphs">into products.</text>
+  <line x1="32" y1="72" x2="808" y2="72" stroke="${t.line}"/>
+
+  <!-- Left: hero number + 3 small stats -->
+  <text class="serif fg num rise d1" x="28" y="166" font-size="${heroSize}"><tspan id="v-contrib">${esc(v.hero)}</tspan></text>
+  <text class="sans mu rise d2" x="32" y="194" font-size="15">contributions in the last year</text>
+  <g class="rise d3">
+    <text class="sans fg num" x="32" y="244" font-size="26" font-weight="700"><tspan id="v-streak">${v.current}</tspan><tspan class="mu" font-size="14" font-weight="400" dx="4">${daysLabel(v.current)}</tspan></text>
+    <text class="sans mu" x="32" y="266" font-size="12" font-weight="600" letter-spacing="0.96">CURRENT STREAK</text>
+    <text class="sans fg num" x="168" y="244" font-size="26" font-weight="700"><tspan id="v-longest">${v.longest}</tspan><tspan class="mu" font-size="14" font-weight="400" dx="4">${daysLabel(v.longest)}</tspan></text>
+    <text class="sans mu" x="168" y="266" font-size="12" font-weight="600" letter-spacing="0.96">LONGEST STREAK</text>
+    <text class="sans fg num" x="304" y="244" font-size="26" font-weight="700"><tspan id="v-stars">${esc(v.stars)}</tspan></text>
+    <text class="sans mu" x="304" y="266" font-size="12" font-weight="600" letter-spacing="0.96">STARS</text>
+  </g>
+
+  <line x1="456" y1="96" x2="456" y2="266" stroke="${t.line}"/>
+
+  <!-- Right: top languages, stacked bar + legend -->
+  <text class="sans mu" x="488" y="108" font-size="12" font-weight="600" letter-spacing="0.96">TOP LANGUAGES</text>
+  <text class="sans mu" x="808" y="108" font-size="12" text-anchor="end">public repos</text>
+${bar}
+  <g class="rise d3">
+${legend}
+  </g>
+
+  <!-- Footer: date and source -->
+  <text class="sans mu" x="32" y="298" font-size="12">Updated <tspan id="v-date">${esc(v.date)}</tspan> · Source: GitHub public data</text>
+</svg>
+`;
+}
+
+async function main() {
+  const main = await fetchMain();
+  console.error(`restrictedContributionsCount: ${main.restricted}`);
+  const all = await fetchAllDays(main.createdAt, main.days);
+  const { current, longest } = streaks(all);
+
+  const repos = await fetchRepos();
+  const stars = repos.reduce((a, r) => a + (r.stargazerCount ?? 0), 0);
+
+  const bytes = new Map();
+  for (const r of repos) {
+    if (r.isFork) continue;
+    for (const e of r.languages?.edges ?? []) bytes.set(e.node.name, (bytes.get(e.node.name) ?? 0) + e.size);
+  }
+  const sorted = [...bytes.entries()].sort((a, b) => b[1] - a[1]);
+  if (sorted.length === 0) throw new Error('no languages found');
+  const top = sorted.slice(0, 4).map(([name, b]) => ({ name, b }));
+  const restBytes = sorted.slice(4).reduce((a, [, b]) => a + b, 0);
+  let list = [...top];
+  if (restBytes > 0) list.push({ name: 'Other', b: restBytes, other: true });
+  let pcts = percentages(list.map((l) => l.b));
+  const last = list.length - 1;
+  if (list[last].other && pcts[last] < 0.5) {
+    list = list.slice(0, last);
+    pcts = percentages(list.map((l) => l.b));
+  }
+  const langs = list.map((l, i) => ({ name: l.name, other: !!l.other, pct: pcts[i] }));
+
+  const v = {
+    hero: fmtInt(main.total),
+    current,
+    longest,
+    stars: fmtInt(stars),
+    date: fmtDate(new Date()),
+    langs,
+  };
+
+  mkdirSync(path.join(ROOT, 'assets'), { recursive: true });
+  const outputs = {};
+  for (const name of ['dark', 'light']) outputs[name] = render(THEMES[name], v);
+  for (const name of ['dark', 'light']) writeFileSync(path.join(ROOT, 'assets', `profile-card-${name}.svg`), outputs[name]);
+
+  console.log(JSON.stringify({ contributions: main.total, currentStreak: current, longestStreak: longest, stars, languages: langs.map((l) => ({ name: l.name, pct: l.pct })), date: v.date }));
+}
+
+main().catch((e) => {
+  console.error(`generate-card failed: ${e.message}`);
+  process.exit(1);
+});
