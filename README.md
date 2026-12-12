@@ -16,12 +16,10 @@ Here are some ideas to get you started:
 - ⚡ Fun fact: ...
 -->
 <p align="center">
- <a href="https://github-readme-stats-eight-theta.vercel.app">
-
-
-   <img height="180em" src="https://github-readme-stats-eight-theta.vercel.app/api?username=iamgiolaga&show_icons=true&theme=tokyonight&include_all_commits=true&count_private=true"/><img height="180em" src="https://github-stats-extended.vercel.app/api/top-langs/?username=iamgiolaga&layout=compact&langs_count=20&theme=tokyonight&size_weight=0.01&count_weight=0.99"/>
-
- </a>
- </p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/profile-card-dark.svg">
+  <img src="./assets/profile-card-light.svg" width="840" alt="Giovanni Laganà on GitHub: contributions in the last year, streaks, stars and top languages">
+</picture>
+</p>
 
 ...plus private repositories that I am working on 😏
