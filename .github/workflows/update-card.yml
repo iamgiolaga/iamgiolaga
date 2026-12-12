@@ -28,6 +28,7 @@ jobs:
           # (score = bytes^SIZE_WEIGHT * repos^COUNT_WEIGHT, as in github-readme-stats).
           # Optional: STAR_ORGS (comma-separated org logins, default "partitelle,ceo-of-agents"): stars of their
           # public non-fork repos are added to the own-repo stars.
+          # Optional: MAX_LANGS (positive integer, default unlimited) caps the number of languages shown.
       - name: Commit and push if changed
         run: |
           if [ -n "$(git status --porcelain assets/)" ]; then
