@@ -26,6 +26,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Optional: SIZE_WEIGHT (default 0.01) and COUNT_WEIGHT (default 0.99) tune the language ranking
           # (score = bytes^SIZE_WEIGHT * repos^COUNT_WEIGHT, as in github-readme-stats).
+          # Optional: STAR_ORGS (comma-separated org logins, default "partitelle,ceo-of-agents"): stars of their
+          # public non-fork repos are added to the own-repo stars.
       - name: Commit and push if changed
         run: |
           if [ -n "$(git status --porcelain assets/)" ]; then

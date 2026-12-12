@@ -16,6 +16,10 @@ function weightFromEnv(name, def) {
 }
 const SIZE_WEIGHT = weightFromEnv('SIZE_WEIGHT', 0.01);
 const COUNT_WEIGHT = weightFromEnv('COUNT_WEIGHT', 0.99);
+const STAR_ORGS = (process.env.STAR_ORGS || 'partitelle,ceo-of-agents')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 if (!TOKEN) {
   console.error('GITHUB_TOKEN is required');
   process.exit(1);
@@ -131,6 +135,26 @@ async function fetchRepos() {
     after = r.pageInfo.endCursor;
   }
   return repos;
+}
+
+async function fetchOrgStars(org) {
+  let total = 0;
+  let after = null;
+  for (;;) {
+    const data = await gql(
+      `query($login:String!,$after:String){ organization(login:$login){
+        repositories(privacy:PUBLIC, first:50, after:$after){
+          pageInfo{ hasNextPage endCursor }
+          nodes{ name stargazerCount isFork } } } }`,
+      { login: org, after },
+    );
+    const r = data.organization?.repositories;
+    if (!r) throw new Error(`organization "${org}" not found or not accessible`);
+    for (const n of r.nodes) if (!n.isFork) total += n.stargazerCount ?? 0;
+    if (!r.pageInfo.hasNextPage) break;
+    after = r.pageInfo.endCursor;
+  }
+  return total;
 }
 
 // largest-remainder rounding to 1 decimal, sum exactly 100.0
@@ -292,7 +316,11 @@ async function main() {
   const { current, longest } = streaks(all);
 
   const repos = await fetchRepos();
-  const stars = repos.reduce((a, r) => a + (r.stargazerCount ?? 0), 0);
+  const ownStars = repos.reduce((a, r) => a + (r.isFork ? 0 : (r.stargazerCount ?? 0)), 0);
+  const orgStars = [];
+  for (const org of STAR_ORGS) orgStars.push([org, await fetchOrgStars(org)]);
+  const stars = ownStars + orgStars.reduce((a, [, n]) => a + n, 0);
+  console.error(`stars: own=${ownStars} ${orgStars.map(([o, n]) => `${o}=${n}`).join(' ')} total=${stars}`);
 
   // Language ranking mirrors github-readme-stats (score = bytes^size_weight * repos^count_weight).
   // Deliberate difference from upstream: its repo counter is a shared variable (order-dependent bug);
