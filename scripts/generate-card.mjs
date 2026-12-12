@@ -6,6 +6,16 @@ import { fileURLToPath } from 'node:url';
 
 const TOKEN = process.env.GITHUB_TOKEN;
 const LOGIN = process.env.GITHUB_LOGIN || 'iamgiolaga';
+// Mirrors github-readme-stats size_weight/count_weight.
+function weightFromEnv(name, def) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be a finite number >= 0, got "${raw}"`);
+  return n;
+}
+const SIZE_WEIGHT = weightFromEnv('SIZE_WEIGHT', 0.01);
+const COUNT_WEIGHT = weightFromEnv('COUNT_WEIGHT', 0.99);
 if (!TOKEN) {
   console.error('GITHUB_TOKEN is required');
   process.exit(1);
@@ -284,15 +294,29 @@ async function main() {
   const repos = await fetchRepos();
   const stars = repos.reduce((a, r) => a + (r.stargazerCount ?? 0), 0);
 
-  const bytes = new Map();
+  // Language ranking mirrors github-readme-stats (score = bytes^size_weight * repos^count_weight).
+  // Deliberate difference from upstream: its repo counter is a shared variable (order-dependent bug);
+  // we use the true per-language repo count.
+  const stat = new Map();
   for (const r of repos) {
     if (r.isFork) continue;
-    for (const e of r.languages?.edges ?? []) bytes.set(e.node.name, (bytes.get(e.node.name) ?? 0) + e.size);
+    const seen = new Set();
+    for (const e of r.languages?.edges ?? []) {
+      const n = e.node.name;
+      const s = stat.get(n) ?? { bytes: 0, count: 0 };
+      s.bytes += e.size;
+      if (!seen.has(n)) { seen.add(n); s.count += 1; }
+      stat.set(n, s);
+    }
   }
-  const sorted = [...bytes.entries()].sort((a, b) => b[1] - a[1]);
+  const sorted = [...stat.entries()]
+    .map(([name, s]) => ({ name, bytes: s.bytes, count: s.count, score: s.bytes ** SIZE_WEIGHT * s.count ** COUNT_WEIGHT }))
+    .sort((a, b) => b.score - a.score || b.bytes - a.bytes || a.name.localeCompare(b.name));
   if (sorted.length === 0) throw new Error('no languages found');
-  const top = sorted.slice(0, 4).map(([name, b]) => ({ name, b }));
-  const restBytes = sorted.slice(4).reduce((a, [, b]) => a + b, 0);
+  console.error(`language weights: SIZE_WEIGHT=${SIZE_WEIGHT} COUNT_WEIGHT=${COUNT_WEIGHT}`);
+  for (const l of sorted) console.error(`  ${l.name}: bytes=${l.bytes} count=${l.count} score=${l.score.toFixed(2)}`);
+  const top = sorted.slice(0, 4).map((l) => ({ name: l.name, b: l.score }));
+  const restBytes = sorted.slice(4).reduce((a, l) => a + l.score, 0);
   let list = [...top];
   if (restBytes > 0) list.push({ name: 'Other', b: restBytes, other: true });
   let pcts = percentages(list.map((l) => l.b));
