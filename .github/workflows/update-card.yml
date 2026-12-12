@@ -24,6 +24,11 @@ jobs:
         run: node scripts/generate-card.mjs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional: SIZE_WEIGHT (default 0.01) and COUNT_WEIGHT (default 0.99) tune the language ranking
+          # (score = bytes^SIZE_WEIGHT * repos^COUNT_WEIGHT, as in github-readme-stats).
+          # Optional: STAR_ORGS (comma-separated org logins, default "partitelle,ceo-of-agents"): stars of their
+          # public non-fork repos are added to the own-repo stars.
+          # Optional: MAX_LANGS (positive integer, default unlimited) caps the number of languages shown.
       - name: Commit and push if changed
         run: |
           if [ -n "$(git status --porcelain assets/)" ]; then

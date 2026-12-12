@@ -6,6 +6,29 @@ import { fileURLToPath } from 'node:url';
 
 const TOKEN = process.env.GITHUB_TOKEN;
 const LOGIN = process.env.GITHUB_LOGIN || 'iamgiolaga';
+// Mirrors github-readme-stats size_weight/count_weight.
+function weightFromEnv(name, def) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be a finite number >= 0, got "${raw}"`);
+  return n;
+}
+const SIZE_WEIGHT = weightFromEnv('SIZE_WEIGHT', 0.01);
+const COUNT_WEIGHT = weightFromEnv('COUNT_WEIGHT', 0.99);
+// Optional cap on the number of languages shown (unset/empty = unlimited).
+function maxLangsFromEnv() {
+  const raw = process.env.MAX_LANGS;
+  if (raw === undefined || raw.trim() === '') return Infinity;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`MAX_LANGS must be a positive integer, got "${raw}"`);
+  return n;
+}
+const MAX_LANGS = maxLangsFromEnv();
+const STAR_ORGS = (process.env.STAR_ORGS || 'partitelle,ceo-of-agents')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 if (!TOKEN) {
   console.error('GITHUB_TOKEN is required');
   process.exit(1);
@@ -123,6 +146,26 @@ async function fetchRepos() {
   return repos;
 }
 
+async function fetchOrgStars(org) {
+  let total = 0;
+  let after = null;
+  for (;;) {
+    const data = await gql(
+      `query($login:String!,$after:String){ organization(login:$login){
+        repositories(privacy:PUBLIC, first:50, after:$after){
+          pageInfo{ hasNextPage endCursor }
+          nodes{ name stargazerCount isFork } } } }`,
+      { login: org, after },
+    );
+    const r = data.organization?.repositories;
+    if (!r) throw new Error(`organization "${org}" not found or not accessible`);
+    for (const n of r.nodes) if (!n.isFork) total += n.stargazerCount ?? 0;
+    if (!r.pageInfo.hasNextPage) break;
+    after = r.pageInfo.endCursor;
+  }
+  return total;
+}
+
 // largest-remainder rounding to 1 decimal, sum exactly 100.0
 function percentages(values) {
   const total = values.reduce((a, b) => a + b, 0);
@@ -142,13 +185,12 @@ const fmtInt = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const fmtDate = (d) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
-const trunc = (s) => (s.length > 18 ? s.slice(0, 17) + '…' : s);
 const r1 = (n) => Math.round(n * 10) / 10;
 const num = (n) => String(r1(n));
 
 function segments(pcts) {
   const n = pcts.length;
-  const avail = 320 - 2 * (n - 1);
+  const avail = 360 - 2 * (n - 1);
   let w = pcts.map((p) => Math.max(4, (p / 100) * avail));
   const sum = w.reduce((a, b) => a + b, 0);
   if (Math.abs(sum - avail) > 1e-9) {
@@ -157,7 +199,7 @@ function segments(pcts) {
   }
   w = w.map(r1);
   const out = [];
-  let x = 488;
+  let x = 448;
   w.forEach((wi, i) => {
     if (i === n - 1) wi = r1(808 - x); // end exactly at 808
     out.push({ x: r1(x), w: wi });
@@ -169,41 +211,62 @@ function segments(pcts) {
 const THEMES = {
   dark: {
     bg: '#121211', fg: '#F2EEE5', mu: '#A39E94', strike: '#FF6A55', line: '#3A3934',
-    lang: ['#A6E36B', '#F0B429', '#7B93FF', '#A68CFF'], other: '#6B665D',
+    lang: ['#A6E36B', '#F0B429', '#7B93FF', '#A68CFF'],
     band: ['#A6E36B', '#F0B429', '#7B93FF', '#A68CFF'],
   },
   light: {
     bg: '#F2EEE5', fg: '#121211', mu: '#5C574E', strike: '#B82C1B', line: '#CFC8BA',
-    lang: ['#0F3D2E', '#8A6410', '#2445C8', '#4B2FC0'], other: '#5C574E',
+    lang: ['#0F3D2E', '#8A6410', '#2445C8', '#4B2FC0'],
     band: ['#0F3D2E', '#F0B429', '#2445C8', '#4B2FC0'],
   },
 };
 
+const TIER_OPACITY = [1, 0.6, 0.35];
+const CHAR_W = 0.56 * 13; // estimated glyph width at font-size 13
+
+function legendName(name, pct) {
+  const pctW = pct.length * CHAR_W;
+  const nameW = 168 - 18 - pctW - 12; // name column minus the percentage and a gap
+  const est = name.length * CHAR_W;
+  if (est <= nameW) return { text: name, textLength: null };
+  if (est <= nameW * 1.15) return { text: name, textLength: Math.round(nameW * 10) / 10 };
+  const max = Math.max(1, Math.floor(nameW / CHAR_W) - 1);
+  return { text: name.slice(0, max).trimEnd() + '…', textLength: null };
+}
+
 function render(t, v) {
-  const rows = v.langs; // [{name,pct,color}] incl. Other as last when present
+  const rows = v.langs; // [{name,pct}]
+  const n = rows.length;
   const segs = segments(rows.map((r) => r.pct));
-  const colorOf = (i) => (rows[i].other ? t.other : t.lang[i]);
+  const colorOf = (i) => t.lang[i % 4];
+  const opacityOf = (i) => TIER_OPACITY[Math.min(Math.floor(i / 4), 2)];
   const heroSize = v.hero.length > 6 ? 72 : 88;
-  const daysLabel = (n) => (n === 1 ? 'day' : 'days');
-  const descLangs = rows.map((r) => `${r.other ? 'other' : r.name} ${r.pct.toFixed(1)}%`).join(', ');
-  const desc = `${v.hero} contributions in the last year. Current streak ${v.current} ${daysLabel(v.current)}, longest streak ${v.longest} ${daysLabel(v.longest)}, ${v.stars} stars on public repos. Top languages in public repos: ${descLangs}. Updated ${v.date}.`;
+  const daysLabel = (k) => (k === 1 ? 'day' : 'days');
+  const descLangs = rows.map((r) => `${r.name} ${r.pct.toFixed(1)}%`).join(', ');
+  const desc = `${v.hero} contributions in the last year. Current streak ${v.current} ${daysLabel(v.current)}, longest streak ${v.longest} ${daysLabel(v.longest)}, ${v.stars} stars on public repos. Languages in public repos: ${descLangs}. Updated ${v.date}.`;
+
+  const legRows = Math.ceil(n / 2);
+  const H = legRows <= 5 ? 320 : 320 + 24 * (legRows - 5);
+  const lastY = 166 + 24 * (legRows - 1);
+  const divY2 = Math.max(266, lastY + 4);
 
   const bar = segs
-    .map((s, i) => `  <rect class="grow d${i + 1}" x="${num(s.x)}" y="124" width="${num(s.w)}" height="10" rx="2" fill="${colorOf(i)}"/>`)
+    .map((s, i) => `  <rect class="grow d${Math.min(i + 1, 5)}" x="${num(s.x)}" y="124" width="${num(s.w)}" height="10" rx="2" fill="${colorOf(i)}" fill-opacity="${opacityOf(i)}"/>`)
     .join('\n');
   const legend = rows
     .map((r, i) => {
-      const y = 166 + 24 * i;
-      const name = r.other
-        ? 'Other'
-        : `<tspan id="v-lang${i + 1}">${esc(trunc(r.name))}</tspan>`;
-      return `    <rect x="488" y="${y - 9}" width="10" height="10" rx="2" fill="${colorOf(i)}"/>
-    <text class="sans fg" x="506" y="${y}" font-size="14">${name}</text>
-    <text class="sans mu num" x="808" y="${y}" font-size="14" text-anchor="end"><tspan id="v-pct${i + 1}">${r.pct.toFixed(1)}%</tspan></text>`;
+      const col = i < legRows ? 0 : 1;
+      const x = col === 0 ? 448 : 640;
+      const y = 166 + 24 * (col === 0 ? i : i - legRows);
+      const ln = legendName(r.name, `${r.pct.toFixed(1)}%`);
+      const fit = ln.textLength ? ` textLength="${ln.textLength}" lengthAdjust="spacingAndGlyphs"` : '';
+      return `    <rect x="${x}" y="${y - 9}" width="10" height="10" rx="2" fill="${colorOf(i)}" fill-opacity="${opacityOf(i)}"/>
+    <text class="sans fg" x="${x + 18}" y="${y}" font-size="13"${fit}><tspan id="v-lang${i + 1}">${esc(ln.text)}</tspan></text>
+    <text class="sans mu num" x="${x + 168}" y="${y}" font-size="13" text-anchor="end"><tspan id="v-pct${i + 1}">${r.pct.toFixed(1)}%</tspan></text>`;
     })
     .join('\n');
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="t d">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="${H}" viewBox="0 0 840 ${H}" role="img" aria-labelledby="t d">
   <title id="t">Giovanni Laganà on GitHub</title>
   <desc id="d">${esc(desc)}</desc>
   <style>
@@ -226,18 +289,18 @@ function render(t, v) {
     @media (prefers-reduced-motion:reduce){*{animation:none!important}}
   </style>
   <defs>
-    <clipPath id="c"><rect width="840" height="320" rx="4"/></clipPath>
+    <clipPath id="c"><rect width="840" height="${H}" rx="4"/></clipPath>
   </defs>
 
   <!-- Card background and top colour band (4 project colours) -->
   <g clip-path="url(#c)">
-    <rect width="840" height="320" fill="${t.bg}"/>
+    <rect width="840" height="${H}" fill="${t.bg}"/>
     <rect class="grow d1" x="0" y="0" width="210" height="4" fill="${t.band[0]}"/>
     <rect class="grow d2" x="210" y="0" width="210" height="4" fill="${t.band[1]}"/>
     <rect class="grow d3" x="420" y="0" width="210" height="4" fill="${t.band[2]}"/>
     <rect class="grow d4" x="630" y="0" width="210" height="4" fill="${t.band[3]}"/>
   </g>
-  <rect x="0.5" y="0.5" width="839" height="319" rx="4" fill="none" stroke="${t.line}"/>
+  <rect x="0.5" y="0.5" width="839" height="${H - 1}" rx="4" fill="none" stroke="${t.line}"/>
 
   <!-- Header: name + handle (left), tagline with struck word (right) -->
   <text class="sans fg" x="32" y="48" font-size="16" font-weight="700">Giovanni Laganà<tspan class="mu" font-weight="400" dx="8">@iamgiolaga</tspan></text>
@@ -259,10 +322,10 @@ function render(t, v) {
     <text class="sans mu" x="304" y="266" font-size="12" font-weight="600" letter-spacing="0.96">STARS</text>
   </g>
 
-  <line x1="456" y1="96" x2="456" y2="266" stroke="${t.line}"/>
+  <line x1="424" y1="96" x2="424" y2="${divY2}" stroke="${t.line}"/>
 
-  <!-- Right: top languages, stacked bar + legend -->
-  <text class="sans mu" x="488" y="108" font-size="12" font-weight="600" letter-spacing="0.96">TOP LANGUAGES</text>
+  <!-- Right: languages, stacked bar + legend -->
+  <text class="sans mu" x="448" y="108" font-size="12" font-weight="600" letter-spacing="0.96">LANGUAGES</text>
   <text class="sans mu" x="808" y="108" font-size="12" text-anchor="end">public repos</text>
 ${bar}
   <g class="rise d3">
@@ -270,7 +333,7 @@ ${legend}
   </g>
 
   <!-- Footer: date and source -->
-  <text class="sans mu" x="32" y="298" font-size="12">Updated <tspan id="v-date">${esc(v.date)}</tspan> · Source: GitHub public data</text>
+  <text class="sans mu" x="32" y="${H - 22}" font-size="12">Updated <tspan id="v-date">${esc(v.date)}</tspan> · Source: GitHub public data</text>
 </svg>
 `;
 }
@@ -282,26 +345,36 @@ async function main() {
   const { current, longest } = streaks(all);
 
   const repos = await fetchRepos();
-  const stars = repos.reduce((a, r) => a + (r.stargazerCount ?? 0), 0);
+  const ownStars = repos.reduce((a, r) => a + (r.isFork ? 0 : (r.stargazerCount ?? 0)), 0);
+  const orgStars = [];
+  for (const org of STAR_ORGS) orgStars.push([org, await fetchOrgStars(org)]);
+  const stars = ownStars + orgStars.reduce((a, [, n]) => a + n, 0);
+  console.error(`stars: own=${ownStars} ${orgStars.map(([o, n]) => `${o}=${n}`).join(' ')} total=${stars}`);
 
-  const bytes = new Map();
+  // Language ranking mirrors github-readme-stats (score = bytes^size_weight * repos^count_weight).
+  // Deliberate difference from upstream: its repo counter is a shared variable (order-dependent bug);
+  // we use the true per-language repo count.
+  const stat = new Map();
   for (const r of repos) {
     if (r.isFork) continue;
-    for (const e of r.languages?.edges ?? []) bytes.set(e.node.name, (bytes.get(e.node.name) ?? 0) + e.size);
+    const seen = new Set();
+    for (const e of r.languages?.edges ?? []) {
+      const n = e.node.name;
+      const s = stat.get(n) ?? { bytes: 0, count: 0 };
+      s.bytes += e.size;
+      if (!seen.has(n)) { seen.add(n); s.count += 1; }
+      stat.set(n, s);
+    }
   }
-  const sorted = [...bytes.entries()].sort((a, b) => b[1] - a[1]);
+  const sorted = [...stat.entries()]
+    .map(([name, s]) => ({ name, bytes: s.bytes, count: s.count, score: s.bytes ** SIZE_WEIGHT * s.count ** COUNT_WEIGHT }))
+    .sort((a, b) => b.score - a.score || b.bytes - a.bytes || a.name.localeCompare(b.name));
   if (sorted.length === 0) throw new Error('no languages found');
-  const top = sorted.slice(0, 4).map(([name, b]) => ({ name, b }));
-  const restBytes = sorted.slice(4).reduce((a, [, b]) => a + b, 0);
-  let list = [...top];
-  if (restBytes > 0) list.push({ name: 'Other', b: restBytes, other: true });
-  let pcts = percentages(list.map((l) => l.b));
-  const last = list.length - 1;
-  if (list[last].other && pcts[last] < 0.5) {
-    list = list.slice(0, last);
-    pcts = percentages(list.map((l) => l.b));
-  }
-  const langs = list.map((l, i) => ({ name: l.name, other: !!l.other, pct: pcts[i] }));
+  console.error(`language weights: SIZE_WEIGHT=${SIZE_WEIGHT} COUNT_WEIGHT=${COUNT_WEIGHT}`);
+  for (const l of sorted) console.error(`  ${l.name}: bytes=${l.bytes} count=${l.count} score=${l.score.toFixed(2)}`);
+  const shown = sorted.slice(0, MAX_LANGS);
+  const pcts = percentages(shown.map((l) => l.score));
+  const langs = shown.map((l, i) => ({ name: l.name, pct: pcts[i] }));
 
   const v = {
     hero: fmtInt(main.total),
